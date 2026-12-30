@@ -565,6 +565,29 @@ fn extract_mp4_audio_track(data: &[u8]) -> Option<AudioTrack> {
     })
 }
 
+/// A fragmented file's samples of `track_id` and their durations (0 where
+/// neither `trun` nor `tfhd` states one); `None` when the file has no `moof`.
+fn read_fragmented_samples(data: &[u8], track_id: u32) -> Option<(Vec<Vec<u8>>, Vec<u32>)> {
+    let frag = super::mp4::build_fragmented_sample_table(data, track_id, 0, 0)?;
+    let mut samples = Vec::with_capacity(frag.len());
+    let mut durations = Vec::with_capacity(frag.len());
+    for s in &frag {
+        let (off, sz) = (s.offset as usize, s.size as usize);
+        let Some(bytes) = off.checked_add(sz).and_then(|end| data.get(off..end)) else {
+            tracing::warn!(
+                track_id,
+                offset = s.offset,
+                size = s.size,
+                "fragmented audio sample out of bounds; truncating"
+            );
+            break;
+        };
+        samples.push(bytes.to_vec());
+        durations.push(s.duration_ticks);
+    }
+    Some((samples, durations))
+}
+
 /// The audio track's samples and their durations: from `moof` / `traf` /
 /// `trun` for a fragmented file (the mp4 crate's `read_sample` returns the
 /// wrong bytes there; see `build_fragmented_sample_table`), else from the
@@ -575,24 +598,8 @@ fn read_track_samples(
     track_id: u32,
     sample_count: u32,
 ) -> Option<(Vec<Vec<u8>>, Vec<u32>)> {
-    if let Some(frag) = super::mp4::build_fragmented_sample_table(data, track_id, 0, 0) {
-        let mut samples = Vec::with_capacity(frag.len());
-        let mut durations = Vec::with_capacity(frag.len());
-        for s in &frag {
-            let (off, sz) = (s.offset as usize, s.size as usize);
-            let Some(bytes) = off.checked_add(sz).and_then(|end| data.get(off..end)) else {
-                tracing::warn!(
-                    track_id,
-                    offset = s.offset,
-                    size = s.size,
-                    "fragmented audio sample out of bounds; truncating"
-                );
-                break;
-            };
-            samples.push(bytes.to_vec());
-            durations.push(s.duration_ticks);
-        }
-        return Some((samples, durations));
+    if let Some(read) = read_fragmented_samples(data, track_id) {
+        return Some(read);
     }
     let mut cursor = Cursor::new(data);
     let mut reader = Mp4Reader::read_header(&mut cursor, size).ok()?;
