@@ -543,6 +543,17 @@ pub(crate) fn bitstream_colour(
 ) -> (Option<Nclx>, frame::hdr_sei::HdrSei) {
     match codec {
         "av1" | "vp9" | "mpeg2" => return header_colour(codec, parameter_sets, first_au),
+        // VP8 has one colour space, BT.601 (RFC 6386 9.2), and says nothing
+        // of primaries or transfer.
+        "vp8" => {
+            let bt601 = Nclx {
+                primaries: 2,
+                transfer: 2,
+                matrix: 6,
+                full_range: false,
+            };
+            return (Some(bt601), frame::hdr_sei::HdrSei::default());
+        }
         _ => {}
     }
     let in_band: Vec<Vec<u8>> =
@@ -623,8 +634,10 @@ fn header_colour(
 /// ([`default_unstated_sd_colour`]); container mastering display / content
 /// light level first, else the SEIs or AV1's metadata OBUs
 /// ([`fill_hdr_static_from_sei`]). H.264 and HEVC (the SPS VUI), AV1, VP9 and
-/// MPEG-2 ([`header_colour`]) — every codec rivet reads the whole colour
-/// statement of; any other keeps the container's say and the BT.709 default.
+/// MPEG-2 ([`header_colour`]), and VP8, which is BT.601 unless its container
+/// says otherwise (rivet's own `WebM` and MP4 do: they hold BT.709) — every
+/// codec rivet reads the whole colour statement of; any other keeps the
+/// container's say and the BT.709 default.
 /// `info` holds the stored picture size.
 pub(crate) fn resolve_source_colour(
     info: &mut StreamInfo,
@@ -651,13 +664,13 @@ pub(crate) fn resolve_source_colour(
 }
 
 /// Whether rivet reads `codec`'s colour statement out of its bitstream (the
-/// demuxers' `resolve_source_colour`): H.264, HEVC, AV1, VP9 and MPEG-2 (as the
-/// demuxers name them). For these a stream's resolved colour is at least what
+/// demuxers' `resolve_source_colour`): H.264, HEVC, AV1, VP9, VP8 and MPEG-2
+/// (as the demuxers name them). For these a stream's resolved colour is at least what
 /// a decoder could see in it; for any other, a silent container resolves to
 /// the default and says nothing about the stream.
 #[must_use]
 pub fn reads_bitstream_colour(codec: &str) -> bool {
-    matches!(codec, "h264" | "h265" | "av1" | "vp9" | "mpeg2")
+    matches!(codec, "h264" | "h265" | "av1" | "vp9" | "vp8" | "mpeg2")
 }
 
 /// Whether a stored picture of `width` x `height` is standard definition to
@@ -797,6 +810,9 @@ pub(super) fn extract_mp4_visual_color_metadata(data: &[u8]) -> Mp4VisualColorMe
                 | b"dvhe"
                 | b"vp08"
                 | b"vp09"
+                | b"mp4v"
+                | b"s263"
+                | b"h263"
                 | b"apcn"
                 | b"apch"
                 | b"apcs"
@@ -1276,23 +1292,22 @@ mod colour_tests {
                 "{w}x{h} matrix {matrix}"
             );
         }
-        // A codec whose bitstream colour is not read (VP8 has none to read)
-        // is not resolved here at all.
-        let mut vp8 = StreamInfo {
-            codec: "vp8".into(),
-            width: 720,
-            height: 480,
-            ..sdr_info()
-        };
-        resolve_source_colour(
-            &mut vp8,
-            ContainerColour::default(),
-            "vp8",
-            &[],
-            None,
-            "test",
-        );
-        assert_eq!(vp8.color_space, ColorSpace::Bt709);
+        // VP8 is BT.601 whatever its size, unless its container says otherwise.
+        for (matrix, space) in [(None, ColorSpace::Bt601), (Some(1), ColorSpace::Bt709)] {
+            let mut vp8 = StreamInfo {
+                codec: "vp8".into(),
+                width: 1920,
+                height: 1080,
+                ..sdr_info()
+            };
+            let stated = ContainerColour {
+                matrix,
+                ..Default::default()
+            };
+            resolve_source_colour(&mut vp8, stated, "vp8", &[], None, "test");
+            assert_eq!(vp8.color_space, space, "container matrix {matrix:?}");
+            assert_eq!(vp8.color_metadata.matrix_coefficients, matrix.unwrap_or(6));
+        }
     }
 
     #[test]
@@ -1567,24 +1582,27 @@ mod colour_tests {
         let mut entry_body = vec![0u8; 78];
         entry_body.extend_from_slice(&colr);
         entry_body.extend_from_slice(&clli);
-        let entry = bx(*b"hvc1", &entry_body);
-        let mut stsd_body = vec![0, 0, 0, 0, 0, 0, 0, 1];
-        stsd_body.extend_from_slice(&entry);
-        let stsd = bx(*b"stsd", &stsd_body);
-        let file = bx(
-            *b"moov",
-            &bx(*b"trak", &bx(*b"mdia", &bx(*b"minf", &bx(*b"stbl", &stsd)))),
-        );
-        let got = extract_mp4_visual_color_metadata(&file);
-        assert_eq!(
-            got.nclx,
-            Some(Nclx {
-                primaries: 9,
-                transfer: 16,
-                matrix: 9,
-                full_range: false
-            })
-        );
-        assert_eq!(got.content_light_level.map(|c| c.max_cll), Some(1000));
+        // `mp4v` too: an MPEG-2 or MPEG-4 track states its colour the same way.
+        for kind in [*b"hvc1", *b"mp4v"] {
+            let entry = bx(kind, &entry_body);
+            let mut stsd_body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            stsd_body.extend_from_slice(&entry);
+            let stsd = bx(*b"stsd", &stsd_body);
+            let file = bx(
+                *b"moov",
+                &bx(*b"trak", &bx(*b"mdia", &bx(*b"minf", &bx(*b"stbl", &stsd)))),
+            );
+            let got = extract_mp4_visual_color_metadata(&file);
+            assert_eq!(
+                got.nclx,
+                Some(Nclx {
+                    primaries: 9,
+                    transfer: 16,
+                    matrix: 9,
+                    full_range: false
+                })
+            );
+            assert_eq!(got.content_light_level.map(|c| c.max_cll), Some(1000));
+        }
     }
 }
