@@ -155,21 +155,35 @@ pub(crate) fn extract_mp4_lossless(data: &[u8]) -> Option<AudioTrack> {
         .values()
         .find(|t| t.track_type().ok() == Some(mp4::TrackType::Audio))
         .map(|t| (t.track_id(), t.timescale(), t.sample_count()))?;
-    let mut samples = Vec::with_capacity(sample_count as usize);
-    let mut durations = Vec::with_capacity(sample_count as usize);
-    for idx in 1..=sample_count {
-        match reader.read_sample(track_id, idx) {
-            Ok(Some(s)) => {
-                durations.push(s.duration);
-                samples.push(s.bytes.to_vec());
-            }
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!(codec, idx, error = %e, "MP4 lossless audio: read_sample failed; keeping what was read");
-                break;
+    // A fragmented file (a CMAF / HLS rendition put together, a recorder's):
+    // the mp4 crate's `read_sample` returns the wrong bytes there.
+    let (samples, durations) = if let Some((samples, mut durations)) =
+        super::read_fragmented_samples(data, track_id)
+    {
+        if durations.contains(&0)
+            && let Some(own) = frame_durations(codec, &private, &samples)
+        {
+            durations = own;
+        }
+        (samples, durations)
+    } else {
+        let mut samples = Vec::with_capacity(sample_count as usize);
+        let mut durations = Vec::with_capacity(sample_count as usize);
+        for idx in 1..=sample_count {
+            match reader.read_sample(track_id, idx) {
+                Ok(Some(s)) => {
+                    durations.push(s.duration);
+                    samples.push(s.bytes.to_vec());
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(codec, idx, error = %e, "MP4 lossless audio: read_sample failed; keeping what was read");
+                    break;
+                }
             }
         }
-    }
+        (samples, durations)
+    };
     if samples.is_empty() {
         return None;
     }
